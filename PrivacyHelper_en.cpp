@@ -1,7 +1,5 @@
-// Copyright (C) 2026 Kollata
-// SPDX-License-Identifier: GPL-3.0-or-later
-//
-// PrivacyHelper_en.cpp
+// PrivacyHelper.cpp
+// Version: v2.1 (Skip '#' and ';' comment lines in PrivacyHelper.cfg)
 //
 // Remote desktop privacy screen:
 //   - Creates a black, always-on-top window covering all physical monitors.
@@ -173,7 +171,13 @@ static std::wstring TrimWide(std::wstring s)
     return s.substr(a, b - a + 1);
 }
 
-static void LoadConfig()
+static bool g_cfgTracked = false;
+static bool g_cfgExisted = false;
+static FILETIME g_cfgLastWrite{};
+static bool g_imgExisted = false;
+static FILETIME g_imgLastWrite{};
+
+static std::wstring GetConfigPath()
 {
     wchar_t exePath[MAX_PATH];
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -181,14 +185,24 @@ static void LoadConfig()
     size_t pos = dir.find_last_of(L"\\/");
     if (pos != std::wstring::npos)
         dir = dir.substr(0, pos + 1);
+    return dir + L"PrivacyHelper.cfg";
+}
 
-    std::wstring cfgPath = dir + L"PrivacyHelper.cfg";
+static void LoadConfig(bool isReload = false)
+{
+    g_configImagePath.clear();
+    g_hideCursorEnabled = true;
+
+    std::wstring cfgPath = GetConfigPath();
 
     std::ifstream f(cfgPath, std::ios::binary);
     if (!f)
     {
-        Log(L"No config file at %s, using defaults (black background, cursor hide on).",
-            cfgPath.c_str());
+        if (!isReload)
+        {
+            Log(L"No config file at %s, using defaults (black background, cursor hide on).",
+                cfgPath.c_str());
+        }
         return;
     }
 
@@ -206,7 +220,7 @@ static void LoadConfig()
         }
 
         std::wstring wline = TrimWide(Utf8ToWide(line));
-        if (wline.empty())
+        if (wline.empty() || wline[0] == L'#' || wline[0] == L';')
             continue;
 
         size_t eq = wline.find(L'=');
@@ -242,6 +256,12 @@ static void LoadConfig()
 
 static void LoadBackgroundImage()
 {
+    if (g_bgImage)
+    {
+        delete g_bgImage;
+        g_bgImage = nullptr;
+    }
+
     if (g_configImagePath.empty())
         return;
 
@@ -308,6 +328,92 @@ static void RestoreSystemCursor()
 {
     SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
     Log(L"System cursor restored to default.");
+}
+
+static bool FileTimeEquals(const FILETIME& a, const FILETIME& b)
+{
+    return a.dwLowDateTime == b.dwLowDateTime && a.dwHighDateTime == b.dwHighDateTime;
+}
+
+static void SnapshotConfigAndImageTimes()
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    std::wstring cfgPath = GetConfigPath();
+    if (GetFileAttributesExW(cfgPath.c_str(), GetFileExInfoStandard, &fad))
+    {
+        g_cfgExisted = true;
+        g_cfgLastWrite = fad.ftLastWriteTime;
+    }
+    else
+    {
+        g_cfgExisted = false;
+        g_cfgLastWrite = {};
+    }
+
+    if (!g_configImagePath.empty() &&
+        GetFileAttributesExW(g_configImagePath.c_str(), GetFileExInfoStandard, &fad))
+    {
+        g_imgExisted = true;
+        g_imgLastWrite = fad.ftLastWriteTime;
+    }
+    else
+    {
+        g_imgExisted = false;
+        g_imgLastWrite = {};
+    }
+    g_cfgTracked = true;
+}
+
+static void CheckConfigHotReload()
+{
+    if (!g_cfgTracked)
+    {
+        SnapshotConfigAndImageTimes();
+        return;
+    }
+
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    std::wstring cfgPath = GetConfigPath();
+    bool cfgNowExists = GetFileAttributesExW(cfgPath.c_str(), GetFileExInfoStandard, &fad) != FALSE;
+    bool cfgChanged = (cfgNowExists != g_cfgExisted) ||
+        (cfgNowExists && !FileTimeEquals(fad.ftLastWriteTime, g_cfgLastWrite));
+
+    bool imgChanged = false;
+    if (!cfgChanged && !g_configImagePath.empty())
+    {
+        bool imgNowExists = GetFileAttributesExW(g_configImagePath.c_str(), GetFileExInfoStandard, &fad) != FALSE;
+        imgChanged = (imgNowExists != g_imgExisted) ||
+            (imgNowExists && !FileTimeEquals(fad.ftLastWriteTime, g_imgLastWrite));
+    }
+
+    if (!cfgChanged && !imgChanged)
+        return;
+
+    std::wstring prevImg = g_configImagePath;
+    bool prevHideCursor = g_hideCursorEnabled;
+
+    if (cfgChanged)
+    {
+        Log(L"Config file change detected, hot-reloading PrivacyHelper.cfg...");
+        LoadConfig(true);
+    }
+
+    if (cfgChanged || imgChanged || prevImg != g_configImagePath)
+    {
+        LoadBackgroundImage();
+        if (g_hwnd && IsWindow(g_hwnd))
+            InvalidateRect(g_hwnd, nullptr, TRUE);
+    }
+
+    if (prevHideCursor != g_hideCursorEnabled)
+    {
+        if (g_hideCursorEnabled)
+            HideSystemCursor();
+        else
+            RestoreSystemCursor();
+    }
+
+    SnapshotConfigAndImageTimes();
 }
 
 static void KeepTopmost()
@@ -581,6 +687,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 oldW = w; oldH = h;
                 ResizeOverlayToVirtualScreen();
             }
+            CheckConfigHotReload();
         }
         else if (wParam == TIMER_AUTOCLOSE)
         {
@@ -635,8 +742,9 @@ static int RunOverlay(HINSTANCE hInstance)
     if (Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdiplusStartupInput, nullptr) != Gdiplus::Ok)
         Log(L"GdiplusStartup failed, background image feature will be unavailable.");
 
-    LoadConfig();
+    LoadConfig(false);
     LoadBackgroundImage();
+    SnapshotConfigAndImageTimes();
 
     WNDCLASS wc{};
     wc.lpfnWndProc = WndProc;
