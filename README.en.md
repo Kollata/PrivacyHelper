@@ -1,5 +1,7 @@
 # PrivacyHelper
 
+[简体中文](README.md) | English
+
 **A lightweight Windows privacy screen that keeps your PC running while protecting the privacy of its physical displays.**
 
 PrivacyHelper is a Win32 C++ privacy screen utility for Windows. It is designed for remote desktop sessions, unattended operation, and situations where you step away from your computer but want Windows and its running tasks to remain active.
