@@ -1,5 +1,6 @@
 # Copyright (C) 2026 Kollata
 # SPDX-License-Identifier: GPL-3.0-or-later
+#
 # install_privacyhelper.ps1
 # One-click installer for PrivacyHelper.exe on any Windows PC:
 #   1. Auto-elevates to Administrator if needed.

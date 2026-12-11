@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Kollata
 // SPDX-License-Identifier: GPL-3.0-or-later
-// PrivacyHelper.cpp
+//
+// PrivacyHelper_en.cpp
 //
 // Remote desktop privacy screen:
 //   - Creates a black, always-on-top window covering all physical monitors.
