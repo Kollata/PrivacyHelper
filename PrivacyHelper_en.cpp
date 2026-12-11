@@ -1,3 +1,5 @@
+// Copyright (C) 2026 Kollata
+// SPDX-License-Identifier: GPL-3.0-or-later
 // PrivacyHelper.cpp
 //
 // Remote desktop privacy screen:

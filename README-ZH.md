@@ -247,6 +247,11 @@ PrivacyHelper/
 
 请优先提供可复现的测试结果，尤其是 UIAccess Band、Peek 行为和远程输入 `INJECTED` 标志；这有助于区分 Windows Shell、DWM、窗口层级和远控输入实现方面的问题。
 
-## License
 
-本项目使用仓库 `LICENSE` 文件中注明的许可证。使用、修改和再分发前，请阅读许可证全文。
+## 许可证
+
+版权所有 (C) 2026 Kollata
+
+本项目采用 GNU 通用公共许可证第 3 版或更高版本（GNU General Public License v3.0 or later）授权。
+
+有关详细信息，请参阅 [LICENSE](LICENSE) 文件。

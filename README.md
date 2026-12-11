@@ -251,4 +251,8 @@ Please prioritize reproducible test results, especially the UIAccess band, Aero 
 
 ## License
 
-This project is distributed under the license specified in the repository's `LICENSE` file. Read the full license before using, modifying, or redistributing the project.
+Copyright (C) 2026 Kollata
+
+This project is licensed under the GNU General Public License v3.0 or later.
+
+See the [LICENSE](LICENSE) file for details.
