@@ -1,6 +1,6 @@
 # PrivacyHelper
 
-[简体中文](README.md) | English
+English | [简体中文](README-ZH.md)
 
 **A lightweight Windows privacy screen that keeps your PC running while protecting the privacy of its physical displays.**
 
