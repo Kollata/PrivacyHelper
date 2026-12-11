@@ -1,5 +1,7 @@
 # PrivacyHelper
 
+简体中文 | [English](README.en.md)
+
 **轻量级 Windows 隐私屏工具：让电脑继续运行，同时保护本地物理屏幕上的隐私。**
 
 PrivacyHelper 是一个基于 Win32 C++ 的 Windows 隐私屏工具，适用于远程桌面控制、无人值守运行，以及用户暂时离开电脑但希望系统和任务继续运行的场景。
