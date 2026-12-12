@@ -17,10 +17,11 @@ PrivacyHelper 是一个基于 Win32 C++ 的 Windows 隐私屏工具，适用于�
 - **覆盖 Windows Shell 界面：** 使用 `uiAccess="true"` Manifest、受信任的代码签名和受保护的安装目录，使遮罩窗口能够进入 `ZBID_UIACCESS` 窗口层级，覆盖普通桌面窗口之上的部分系统 Shell 界面。
 - **Aero Peek 防穿透：** 使用 `DwmSetWindowAttribute(DWMWA_EXCLUDED_FROM_PEEK)`，避免任务栏悬停预览/Aero Peek 使遮罩窗口被淡化或隐藏。该行为已在项目作者的 Windows 环境中实际验证。
 - **本地输入隔离：** 通过 `WH_MOUSE_LL` 和 `WH_KEYBOARD_LL` 低级钩子拦截不带 `INJECTED` 标志的输入，并放行带相应注入标志的事件。远程输入能否正常通过，取决于远控软件的输入实现。
-- **本地光标隐藏：** 默认使用透明系统光标替换标准系统光标，避免本地物理屏幕看到光标移动；退出时恢复系统光标。
+- **本地光标隐藏：** 默认使用 Windows 放大镜接口（Magnification API）在本地物理屏幕上隐藏光标，不替换光标图案；旧的透明光标方式仍可选用（`cursormode=replace`）。
+- **配置热重载：** 修改 `PrivacyHelper.cfg` 或背景图片后约 1 秒生效，无需重启。
 - **多显示器与高 DPI：** 使用 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 和 `SM_*VIRTUALSCREEN` 指标适配多显示器布局，并响应显示器变化。
 - **自定义背景：** 支持从 `PrivacyHelper.cfg` 读取图片路径，按比例缩放并居中显示，不裁切图片。
-- **安全退出与诊断：** 提供退出/切换热键、短时测试模式、输入注入诊断模式、光标紧急恢复参数，以及 UI 线程心跳看门狗。
+- **安全退出与诊断：** 提供热键、单实例保护、短时测试模式、输入注入诊断模式、光标紧急恢复参数，以及兼容睡眠唤醒的 UI 线程心跳看门狗。
 
 ## 工作原理
 
@@ -40,11 +41,10 @@ SetWindowDisplayAffinity(g_hwnd, WDA_EXCLUDEFROMCAPTURE);
 
 普通 `HWND_TOPMOST` 窗口无法可靠覆盖所有 Windows Shell 界面。PrivacyHelper 使用嵌入式 UAC Manifest 请求 `uiAccess="true"`，并通过安装脚本完成本机代码签名和受保护目录部署。
 
-Manifest 由源码中的链接器指令嵌入：
+Manifest 必须在编译时通过链接器命令行参数嵌入（见[编译](#编译)）：
 
-```cpp
-#pragma comment(linker, "/MANIFEST:EMBED")
-#pragma comment(linker, "/MANIFESTUAC:\"level='asInvoker' uiAccess='true'\"")
+```powershell
+cl /utf-8 /EHsc /O2 /std:c++17 /DUNICODE /D_UNICODE PrivacyHelper_en.cpp /Fe:PrivacyHelper.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED "/MANIFESTUAC:level='asInvoker' uiAccess='true'"
 ```
 
 Windows 的 UIAccess 安全检查要求程序具有受信任的数字签名，并从安全位置运行，例如：
@@ -76,21 +76,14 @@ DwmSetWindowAttribute(
 
 该属性用于请求 DWM 在 Peek 预览过程中排除指定窗口。项目作者的实际测试中，启用 UIAccess 后，开始菜单、任务栏以及任务栏缩略图触发的桌面预览不再使物理屏幕上的遮罩消失。
 
-### 4. 系统光标隐藏
+### 4. 光标隐藏
 
-鼠标指针可能由系统以独立于普通窗口的方式呈现，单纯提高遮罩窗口层级不一定能遮住它。PrivacyHelper 使用 `CreateCursor` 创建透明光标，再通过 `SetSystemCursor` 替换一组标准系统光标。
+鼠标指针绘制在普通窗口内容之上，提高窗口层级也遮不住。PrivacyHelper 提供两种方式：
 
-退出时调用：
+- **`magnify`（默认）：** 调用放大镜接口的 `MagShowSystemCursor(FALSE)`，不修改光标图案。项目作者用 RustDesk 测试时，本地物理屏幕看不到光标，远程端可见，文本框内和断开重连后也正常。
+- **`replace`：** 用 `SetSystemCursor` 替换为透明系统光标。同样的测试中，重连后远程端光标消失。
 
-```cpp
-SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
-```
-
-恢复系统默认光标。
-
-**注意：** `SetSystemCursor` 修改的是当前 Windows 会话使用的系统光标资源，不是只修改某一台物理显示器。某些远程桌面软件会读取或同步服务端的系统光标形状，因此隐藏光标可能影响远程端的指针显示。若远程端需要显示服务端光标，可在配置文件中设置 `hidecursor=0`。项目作者已在自己的 RustDesk 环境中验证默认隐藏光标时，本地光标不可见且远程操作仍可正常使用；其他客户端请自行测试。
-
-若程序被强制结束，未执行正常清理，可运行 `-r restorecursor` 恢复系统光标。
+其他远程桌面软件的表现可能不同，请自行测试。
 
 ### 5. 本地与远程输入隔离
 
@@ -99,7 +92,7 @@ SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
 - 鼠标：检查 `MSLLHOOKSTRUCT.flags` 中的 `LLMHF_INJECTED`。
 - 键盘：检查 `KBDLLHOOKSTRUCT.flags` 中的 `LLKHF_INJECTED`。
 
-默认情况下，不带对应 `INJECTED` 标志的输入会被拦截；带标志的输入会继续传递。`Ctrl`、`Alt`、`F10`、`F11` 和 `F12` 属于豁免键，以便保留程序的紧急退出和切换热键。
+默认情况下，不带对应 `INJECTED` 标志的输入会被拦截；带标志的输入会继续传递。`Ctrl`、`Alt`、`F8`、`F10`、`F11` 和 `F12` 属于豁免键，以保留退出和切换热键。这是有意设计：在本机键盘前的人同样可以使用这些热键，包括退出隐私屏。
 
 不同远程桌面软件可能采用不同的输入注入方式，并不保证所有远控软件的事件都会带有 `INJECTED` 标志。若远程键鼠无法操作，请先运行 `-r mousetest` 或 `-r keyboardtest` 检查日志，再判断是否与输入注入方式有关。
 
@@ -126,10 +119,10 @@ SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
 在已配置 x64 MSVC 环境的 **Developer Command Prompt** 或 **Developer PowerShell** 中，进入源码目录执行：
 
 ```powershell
-cl /EHsc /O2 /std:c++17 /DUNICODE /D_UNICODE PrivacyHelper_en.cpp /Fe:PrivacyHelper.exe /link /SUBSYSTEM:WINDOWS
+cl /utf-8 /EHsc /O2 /std:c++17 /DUNICODE /D_UNICODE PrivacyHelper_en.cpp /Fe:PrivacyHelper.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED "/MANIFESTUAC:level='asInvoker' uiAccess='true'"
 ```
 
-源码通过 `#pragma comment(lib, ...)` 指定所需 Windows 库，并通过链接器指令嵌入 `uiAccess="true"` Manifest。
+源码通过 `#pragma comment(lib, ...)` 链接所需的 Windows 库。`uiAccess="true"` Manifest 由上面的 `/MANIFESTUAC` 参数嵌入，请勿省略。
 
 编译完成后，不要直接从 `Downloads`、桌面等普通用户可写目录运行 UIAccess 程序；请先执行安装和签名步骤。
 
@@ -142,6 +135,8 @@ PrivacyHelper.exe
 install_privacyhelper.ps1
 PrivacyHelper.cfg    （可选）
 ```
+
+如果 PrivacyHelper 正在运行，请先按 `Ctrl + Alt + F12` 退出。安装脚本不会覆盖已安装的 `PrivacyHelper.cfg`。
 
 在该目录打开 PowerShell，执行：
 
@@ -173,12 +168,16 @@ Get-AuthenticodeSignature "C:\Program Files\PrivacyHelper\PrivacyHelper.exe" |
 ```ini
 image=D:\Wallpapers\privacy.png
 hidecursor=1
+cursormode=magnify
 ```
+
+以 `#` 或 `;` 开头的行是注释。程序运行时修改即可生效。
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `image` | 不设置 | 背景图片路径；不设置时使用纯黑背景。图片等比例缩放、居中显示，不裁切。 |
-| `hidecursor` | `1` | `1` / `true` 开启透明系统光标；`0` / `false` 关闭。 |
+| `hidecursor` | `1` | `1` / `true` 隐藏本地光标；`0` / `false` 显示。 |
+| `cursormode` | `magnify` | `magnify`：通过放大镜接口隐藏。`replace`：替换为透明系统光标。 |
 
 为兼容旧配置，若文件第一条有效内容不是 `key=value` 格式，程序会将该行作为图片路径处理。
 
@@ -189,6 +188,7 @@ hidecursor=1
 | `Ctrl + Alt + F12` | 退出隐私屏，并执行正常清理与光标恢复。 |
 | `Ctrl + Alt + F11` | 开启/关闭本地鼠标输入阻断。 |
 | `Ctrl + Alt + F10` | 开启/关闭本地键盘输入阻断。 |
+| `Ctrl + Alt + F8` | 切换本地光标隐藏。 |
 | `-r test` | 显示遮罩 10 秒后自动退出，用于首次安全测试。 |
 | `-r mousetest` | 运行 20 秒鼠标输入诊断，记录 `INJECTED` 标志。 |
 | `-r keyboardtest` | 运行 20 秒键盘输入诊断，记录 `INJECTED` 标志。 |
@@ -216,7 +216,9 @@ hidecursor=1
 
 - **`HasUIAccess=0` 或 `band = 1`：** 检查 EXE 是否签名有效、是否位于 `Program Files` 等受保护目录，以及系统策略是否允许 UIAccess。
 - **远程键盘或鼠标无法操作：** 分别运行 `-r keyboardtest` / `-r mousetest`，检查远控软件输入事件的 `injected` 值。不要假定所有远控软件都采用相同的输入注入机制。
-- **本地光标没有恢复：** 运行 `-r restorecursor`。若仍未恢复，可在 Windows 鼠标指针设置中重新应用当前指针方案。
+- **本地光标没有恢复（`replace` 模式）：** 运行 `-r restorecursor`。若仍未恢复，可在 Windows 鼠标指针设置中重新应用当前指针方案。
+- **重连后远程端看不到光标：** 确认 `cursormode` 没有设置为 `replace`。
+- **启动时提示“从服务器返回了一个参照”：** 程序没有受信任的签名。请运行安装脚本，并从桌面快捷方式启动。
 - **任务栏预览时遮罩仍有泄露：** 检查 UIAccess Band 是否为 2，并查看日志中 `DwmSetWindowAttribute(DWMWA_EXCLUDED_FROM_PEEK)` 是否失败。
 
 程序包含 UI 线程心跳看门狗：若主窗口消息循环超过设定时间未更新心跳，看门狗会尝试恢复系统光标并强制结束进程，以降低遮罩卡死后无法退出的风险。强制结束属于最后一道保护，不等同于完整的正常清理流程。
@@ -227,7 +229,7 @@ hidecursor=1
 - UIAccess 不能覆盖安全桌面上的 `Ctrl + Alt + Delete`（SAS）、Windows 登录/锁屏界面等受保护界面。
 - 不保证支持独占全屏 DirectX 游戏。
 - 本地输入阻断依赖 `INJECTED` 标志判断；不带该标志的远程输入可能被误判为本地输入并拦截。
-- 透明系统光标替换作用于当前 Windows 会话，可能影响某些远控软件的远程光标显示。
+- `cursormode=replace` 会修改整个 Windows 会话的光标，可能导致某些远控软件的远程光标不可见。
 - 本程序主要用于提升本地物理屏幕隐私，不是防止恶意软件、具备管理员权限的攻击者或所有形式屏幕采集的安全边界。
 - 启用后本地物理键鼠默认受到阻断。请先使用 `-r test` 测试退出热键，并确保自己知道如何使用 `-r restorecursor` 恢复光标，再用于无人值守场景。
 
@@ -235,10 +237,13 @@ hidecursor=1
 
 ```text
 PrivacyHelper/
+├── docs/release-notes/        # 发行说明（中英文）
 ├── PrivacyHelper_en.cpp       # C++ 主程序源码
+├── PrivacyHelper.cfg          # 示例配置
 ├── install_privacyhelper.ps1  # 本机证书、签名与安装脚本
-├── README.md                  # 中文说明
-└── README.en.md               # English documentation
+├── LICENSE
+├── README.md                  # English documentation
+└── README-ZH.md               # 中文说明
 ```
 
 ## 反馈与贡献

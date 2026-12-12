@@ -1,22 +1,15 @@
-# Copyright (C) 2026 Kollata
-# SPDX-License-Identifier: GPL-3.0-or-later
-#
-# install_privacyhelper.ps1
-# One-click installer for PrivacyHelper.exe on any Windows PC:
-#   1. Auto-elevates to Administrator if needed.
-#   2. Reuses or creates a local code-signing cert ("CN=PrivacyHelper Local")
-#      and trusts it in LocalMachine\Root.
-#   3. Copies PrivacyHelper.exe (and PrivacyHelper.cfg if present) to
-#      C:\Program Files\PrivacyHelper\.
-#   4. Signs the installed PrivacyHelper.exe so uiAccess="true" works.
-#   5. Creates a Desktop shortcut.
+# install_privacyhelper.ps1 (v2.2)
+# Signs PrivacyHelper.exe with a local certificate, installs it to
+# C:\Program Files\PrivacyHelper\ and creates a Desktop shortcut.
 
 $ErrorActionPreference = "Stop"
 
+# Stay open on any error so the message can be read.
+trap { Write-Host "[ERROR] $_" -ForegroundColor Red; Read-Host "Press Enter to exit"; exit 1 }
+
 # 1. Require Administrator privileges
-$currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Write-Host "Requesting Administrator privileges..."
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
     exit 0
 }
@@ -24,75 +17,50 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $srcExe = Join-Path $scriptDir "PrivacyHelper.exe"
 $srcCfg = Join-Path $scriptDir "PrivacyHelper.cfg"
+if (-not (Test-Path $srcExe)) { throw "PrivacyHelper.exe not found in: $scriptDir" }
 
-if (-not (Test-Path $srcExe)) {
-    Write-Host "[ERROR] PrivacyHelper.exe not found in: $scriptDir" -ForegroundColor Red
-    Read-Host "Press Enter to exit"
-    exit 1
+# A running copy locks the exe. Do not kill it: that would leave the cursor hidden.
+if (Get-Process -Name "PrivacyHelper" -ErrorAction SilentlyContinue) {
+    throw "PrivacyHelper is running. Press Ctrl+Alt+F12 to exit it, then run this script again."
 }
 
-# 2. Reuse existing cert or create a new self-signed code-signing cert
+# 2. Reuse or create the code-signing certificate
 $certSubject = "CN=PrivacyHelper Local"
-$cert = Get-ChildItem -Path "Cert:\LocalMachine\My" |
+$cert = Get-ChildItem "Cert:\LocalMachine\My" |
     Where-Object { $_.Subject -eq $certSubject -and $_.NotAfter -gt (Get-Date).AddDays(7) } |
     Select-Object -First 1
-
 if (-not $cert) {
-    Write-Host "Creating self-signed code-signing certificate..."
-    $cert = New-SelfSignedCertificate `
-        -Type CodeSigningCert `
-        -Subject $certSubject `
-        -CertStoreLocation "Cert:\LocalMachine\My" `
+    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $certSubject `
+        -CertStoreLocation "Cert:\LocalMachine\My" -KeyExportPolicy NonExportable `
         -NotAfter (Get-Date).AddYears(10)
-} else {
-    Write-Host "Reusing existing certificate: $($cert.Thumbprint)"
 }
-
-# Ensure the certificate is in LocalMachine\Root
-$rootCert = Get-ChildItem -Path "Cert:\LocalMachine\Root" |
-    Where-Object { $_.Thumbprint -eq $cert.Thumbprint } |
-    Select-Object -First 1
-
-if (-not $rootCert) {
-    Write-Host "Installing certificate into Trusted Root Certification Authorities..."
+if (-not (Test-Path "Cert:\LocalMachine\Root\$($cert.Thumbprint)")) {
     $cerPath = Join-Path $env:TEMP "PrivacyHelper_Local.cer"
     Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
     Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
     Remove-Item $cerPath -Force -ErrorAction SilentlyContinue
 }
 
-# 3. Copy files to C:\Program Files\PrivacyHelper
+# 3. Copy files (an existing installed cfg is kept)
 $installDir = Join-Path $env:ProgramFiles "PrivacyHelper"
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-
 $dstExe = Join-Path $installDir "PrivacyHelper.exe"
-Copy-Item -Path $srcExe -Destination $dstExe -Force
+$dstCfg = Join-Path $installDir "PrivacyHelper.cfg"
+Copy-Item $srcExe $dstExe -Force
+if ((Test-Path $srcCfg) -and -not (Test-Path $dstCfg)) { Copy-Item $srcCfg $dstCfg }
 
-if (Test-Path $srcCfg) {
-    Copy-Item -Path $srcCfg -Destination (Join-Path $installDir "PrivacyHelper.cfg") -Force
-}
-
-# 4. Sign PrivacyHelper.exe
-Write-Host "Signing $dstExe..."
+# 4. Sign
 $sig = Set-AuthenticodeSignature -FilePath $dstExe -Certificate $cert
-if ($sig.Status -ne "Valid") {
-    Write-Host "[WARNING] Signature status: $($sig.Status) - $($sig.StatusMessage)" -ForegroundColor Yellow
-} else {
-    Write-Host "Signature valid." -ForegroundColor Green
-}
+if ($sig.Status -ne "Valid") { throw "Signature status: $($sig.Status) - $($sig.StatusMessage)" }
 
-# 5. Create Desktop shortcut
-$desktop = [Environment]::GetFolderPath("Desktop")
-$lnkPath = Join-Path $desktop "PrivacyHelper.lnk"
-$wsh = New-Object -ComObject WScript.Shell
-$shortcut = $wsh.CreateShortcut($lnkPath)
+# 5. Desktop shortcut
+$lnkPath = Join-Path ([Environment]::GetFolderPath("Desktop")) "PrivacyHelper.lnk"
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($lnkPath)
 $shortcut.TargetPath = $dstExe
 $shortcut.WorkingDirectory = $installDir
 $shortcut.Description = "Remote Desktop Privacy Screen"
 $shortcut.Save()
 
-Write-Host ""
-Write-Host "Installation complete!" -ForegroundColor Green
-Write-Host "Installed to: $dstExe"
-Write-Host "Shortcut created on Desktop: $lnkPath"
+Write-Host "Installation complete: $dstExe" -ForegroundColor Green
+Write-Host "Config file: $dstCfg"
 Read-Host "Press Enter to exit"

@@ -1,5 +1,13 @@
 // PrivacyHelper.cpp
-// Version: v2.1 (Skip '#' and ';' comment lines in PrivacyHelper.cfg)
+// Version: v0.3.0 (cursormode=magnify is the default)
+//   - Watchdog survives sleep/resume; single instance; safe log truncation.
+//   - Re-hides the cursor after theme / pointer scheme changes and resume.
+//   - Background image is copied to memory, so the file is not locked.
+//   - cursormode=replace|magnify ; Ctrl+Alt+F8 toggles cursor hiding.
+//
+// Build (the uiAccess manifest MUST be given on the linker command line):
+//   cl /utf-8 /EHsc /O2 /std:c++17 /DUNICODE /D_UNICODE PrivacyHelper_en.cpp /Fe:PrivacyHelper.exe
+//      /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED "/MANIFESTUAC:level='asInvoker' uiAccess='true'"
 //
 // Remote desktop privacy screen:
 //   - Creates a black, always-on-top window covering all physical monitors.
@@ -33,6 +41,7 @@
 #include <objidl.h> // GDI+ requires IStream and related types, which WIN32_LEAN_AND_MEAN excludes.
 #include <gdiplus.h>
 #include <dwmapi.h>
+#include <magnification.h>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -45,10 +54,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "dwmapi.lib")
-
-// Embed UAC manifest requesting uiAccess="true" without requiring elevation.
-#pragma comment(linker, "/MANIFEST:EMBED")
-#pragma comment(linker, "/MANIFESTUAC:\"level='asInvoker' uiAccess='true'\"")
+#pragma comment(lib, "magnification.lib")
 
 // ---------------------------------------------------------------------
 // Logging: Writes to %TEMP%\PrivacyHelper.log.
@@ -60,7 +66,7 @@ static void Log(const wchar_t* fmt, ...)
     wchar_t buf[1024];
     va_list args;
     va_start(args, fmt);
-    vswprintf_s(buf, fmt, args);
+    _vsnwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, args);
     va_end(args);
 
     wchar_t path[MAX_PATH];
@@ -112,15 +118,18 @@ static std::atomic<bool> g_keyboardTestLogging{ false };
 
 // ---- Background image ----
 static std::wstring g_configImagePath;
-static Gdiplus::Image* g_bgImage = nullptr;
+static Gdiplus::Bitmap* g_bgImage = nullptr;
 static ULONG_PTR g_gdiplusToken = 0;
 
 // ---- Cursor hiding (enabled by default; set hidecursor=0 in .cfg to disable) ----
 static bool g_hideCursorEnabled = true;
+static bool g_useMagnifier = true;           // Default; cursormode=replace for the old method.
+static std::atomic<int> g_cursorApplied{ 0 }; // 0=none, 1=replaced, 2=magnifier
 
 constexpr UINT HOTKEY_ID = 1;
 constexpr UINT HOTKEY_ID_TOGGLE_MOUSE = 2;    // Ctrl+Alt+F11: Toggle mouse blocking without exiting.
 constexpr UINT HOTKEY_ID_TOGGLE_KEYBOARD = 3; // Ctrl+Alt+F10: Toggle keyboard blocking without exiting.
+constexpr UINT HOTKEY_ID_TOGGLE_CURSOR = 4;   // Ctrl+Alt+F8: Toggle cursor hiding.
 constexpr UINT TIMER_TOPMOST = 1001;
 constexpr UINT TIMER_MONITOR = 1002;
 constexpr UINT TIMER_AUTOCLOSE = 1003;
@@ -192,6 +201,7 @@ static void LoadConfig(bool isReload = false)
 {
     g_configImagePath.clear();
     g_hideCursorEnabled = true;
+    g_useMagnifier = true;
 
     std::wstring cfgPath = GetConfigPath();
 
@@ -229,6 +239,12 @@ static void LoadConfig(bool isReload = false)
             std::wstring key = TrimWide(wline.substr(0, eq));
             std::wstring val = TrimWide(wline.substr(eq + 1));
 
+            // Allow trailing comments on non-path values, and quoted paths.
+            if (_wcsicmp(key.c_str(), L"image") != 0)
+                val = TrimWide(val.substr(0, val.find_first_of(L"#;")));
+            else if (val.size() >= 2 && val.front() == L'"' && val.back() == L'"')
+                val = val.substr(1, val.size() - 2);
+
             if (_wcsicmp(key.c_str(), L"image") == 0)
             {
                 g_configImagePath = val;
@@ -238,6 +254,11 @@ static void LoadConfig(bool isReload = false)
             {
                 g_hideCursorEnabled = (val == L"1" || _wcsicmp(val.c_str(), L"true") == 0);
                 Log(L"Config: hidecursor = %d", g_hideCursorEnabled ? 1 : 0);
+            }
+            else if (_wcsicmp(key.c_str(), L"cursormode") == 0)
+            {
+                g_useMagnifier = (_wcsicmp(val.c_str(), L"replace") != 0);
+                Log(L"Config: cursormode = %s", g_useMagnifier ? L"magnify" : L"replace");
             }
             else
             {
@@ -273,17 +294,32 @@ static void LoadBackgroundImage()
         return;
     }
 
-    g_bgImage = new Gdiplus::Image(g_configImagePath.c_str());
-    if (g_bgImage->GetLastStatus() != Gdiplus::Ok)
+    // Decode, copy into a memory bitmap, then release the source so the file is not locked.
+    Gdiplus::Bitmap source(g_configImagePath.c_str());
+    if (source.GetLastStatus() != Gdiplus::Ok)
     {
         Log(L"Failed to load image, GDI+ status=%d, falling back to black.",
-            (int)g_bgImage->GetLastStatus());
+            (int)source.GetLastStatus());
+        return;
+    }
+
+    UINT w = source.GetWidth(), h = source.GetHeight();
+    g_bgImage = new Gdiplus::Bitmap(w, h, PixelFormat32bppPARGB);
+    Gdiplus::Status status = g_bgImage->GetLastStatus();
+    if (status == Gdiplus::Ok)
+    {
+        Gdiplus::Graphics g(g_bgImage);
+        status = g.DrawImage(&source, 0, 0, w, h);
+    }
+    if (status != Gdiplus::Ok)
+    {
+        Log(L"Failed to copy image, GDI+ status=%d, falling back to black.", (int)status);
         delete g_bgImage;
         g_bgImage = nullptr;
         return;
     }
 
-    Log(L"Background image loaded: %u x %u", g_bgImage->GetWidth(), g_bgImage->GetHeight());
+    Log(L"Background image loaded: %u x %u", w, h);
 }
 
 // ---------------------------------------------------------------------
@@ -328,6 +364,41 @@ static void RestoreSystemCursor()
 {
     SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
     Log(L"System cursor restored to default.");
+}
+
+// Brings the cursor state in line with the current settings. UI thread only.
+static void ApplyCursorState()
+{
+    int want = !g_hideCursorEnabled ? 0 : (g_useMagnifier ? 2 : 1);
+    int have = g_cursorApplied.load();
+
+    if (have == 1 && want != 1)
+        RestoreSystemCursor();
+    if (have == 2 && want != 2)
+    {
+        MagShowSystemCursor(TRUE);
+        MagUninitialize();
+    }
+
+    if (want == 1)
+    {
+        HideSystemCursor(); // Re-applied even if already active (theme change, resume).
+    }
+    else if (want == 2)
+    {
+        if (have != 2 && !MagInitialize())
+        {
+            Log(L"MagInitialize failed, err=%lu", GetLastError());
+            want = 0;
+        }
+        else if (!MagShowSystemCursor(FALSE))
+        {
+            Log(L"MagShowSystemCursor failed, err=%lu", GetLastError());
+            MagUninitialize();
+            want = 0;
+        }
+    }
+    g_cursorApplied.store(want);
 }
 
 static bool FileTimeEquals(const FILETIME& a, const FILETIME& b)
@@ -391,6 +462,7 @@ static void CheckConfigHotReload()
 
     std::wstring prevImg = g_configImagePath;
     bool prevHideCursor = g_hideCursorEnabled;
+    bool prevMagnifier = g_useMagnifier;
 
     if (cfgChanged)
     {
@@ -405,13 +477,8 @@ static void CheckConfigHotReload()
             InvalidateRect(g_hwnd, nullptr, TRUE);
     }
 
-    if (prevHideCursor != g_hideCursorEnabled)
-    {
-        if (g_hideCursorEnabled)
-            HideSystemCursor();
-        else
-            RestoreSystemCursor();
-    }
+    if (prevHideCursor != g_hideCursorEnabled || prevMagnifier != g_useMagnifier)
+        ApplyCursorState();
 
     SnapshotConfigAndImageTimes();
 }
@@ -535,6 +602,7 @@ static bool IsExemptKey(DWORD vkCode)
     {
     case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
     case VK_MENU:    case VK_LMENU:    case VK_RMENU:
+    case VK_F8:
     case VK_F10:
     case VK_F11:
     case VK_F12:
@@ -606,14 +674,23 @@ static int RunKeyboardTestMode()
 
 static DWORD WINAPI WatchdogThread(LPVOID)
 {
+    ULONGLONG prevTick = GetTickCount64();
     for (;;)
     {
         Sleep(1000);
+        ULONGLONG now = GetTickCount64();
+
+        // GetTickCount64 includes time spent asleep. A large gap between our own
+        // iterations means the machine was suspended, not that the UI hung.
+        if (now - prevTick > 3000)
+            g_lastHeartbeat.store(now);
+        prevTick = now;
+
         ULONGLONG last = g_lastHeartbeat.load();
-        if (last != 0 && GetTickCount64() - last > 5000)
+        if (last != 0 && now > last && now - last > 5000)
         {
             Log(L"Watchdog: no heartbeat for 5s, force exiting.");
-            if (g_hideCursorEnabled)
+            if (g_cursorApplied.load() == 1)
                 RestoreSystemCursor();
             TerminateProcess(GetCurrentProcess(), 1);
         }
@@ -700,6 +777,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         ResizeOverlayToVirtualScreen();
         return 0;
 
+    case WM_SETTINGCHANGE:
+        if (wParam == SPI_SETCURSORS && g_cursorApplied.load() != 0)
+            ApplyCursorState();
+        return 0;
+
+    case WM_THEMECHANGED:
+        if (g_cursorApplied.load() != 0)
+            ApplyCursorState();
+        return 0;
+
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMRESUMEAUTOMATIC)
+        {
+            g_lastHeartbeat.store(GetTickCount64());
+            ResizeOverlayToVirtualScreen();
+            ApplyCursorState();
+        }
+        return TRUE;
+
     case WM_RESTORE_TOPMOST:
         KeepTopmost();
         return 0;
@@ -720,6 +816,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             bool newState = !g_blockLocalKeyboard.load();
             g_blockLocalKeyboard.store(newState);
             Log(L"Keyboard block toggled to %d via Ctrl+Alt+F10", newState ? 1 : 0);
+        }
+        else if (wParam == HOTKEY_ID_TOGGLE_CURSOR)
+        {
+            g_hideCursorEnabled = !g_hideCursorEnabled;
+            ApplyCursorState();
+            Log(L"Cursor hiding toggled to %d via Ctrl+Alt+F8", g_hideCursorEnabled ? 1 : 0);
         }
         return 0;
 
@@ -797,14 +899,16 @@ static int RunOverlay(HINSTANCE hInstance)
     if (!RegisterHotKey(g_hwnd, HOTKEY_ID_TOGGLE_KEYBOARD, MOD_CONTROL | MOD_ALT, VK_F10))
         Log(L"RegisterHotKey(Ctrl+Alt+F10) failed, err=%lu", GetLastError());
 
+    if (!RegisterHotKey(g_hwnd, HOTKEY_ID_TOGGLE_CURSOR, MOD_CONTROL | MOD_ALT, VK_F8))
+        Log(L"RegisterHotKey(Ctrl+Alt+F8) failed, err=%lu", GetLastError());
+
     ShowWindow(g_hwnd, SW_SHOW);
     KeepTopmost();
     LogWindowBand();
     InstallHooks();
     InstallMouseHook();
     InstallKeyboardHook();
-    if (g_hideCursorEnabled)
-        HideSystemCursor();
+    ApplyCursorState();
     Log(L"Mouse/keyboard blocking active by default. Ctrl+Alt+F11 toggles mouse, "
         L"Ctrl+Alt+F10 toggles keyboard, Ctrl+Alt+F12 exits overlay.");
 
@@ -825,10 +929,11 @@ static int RunOverlay(HINSTANCE hInstance)
     UnregisterHotKey(g_hwnd, HOTKEY_ID);
     UnregisterHotKey(g_hwnd, HOTKEY_ID_TOGGLE_MOUSE);
     UnregisterHotKey(g_hwnd, HOTKEY_ID_TOGGLE_KEYBOARD);
+    UnregisterHotKey(g_hwnd, HOTKEY_ID_TOGGLE_CURSOR);
     RemoveMouseHook();
     RemoveKeyboardHook();
-    if (g_hideCursorEnabled)
-        RestoreSystemCursor();
+    g_hideCursorEnabled = false;
+    ApplyCursorState();
 
     if (g_bgImage)
     {
@@ -867,6 +972,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
     {
         Log(L"Warning: UIAccess is 0. Ensure binary is signed with a trusted cert "
             L"and launched from a secure directory (e.g., C:\\Program Files\\).");
+    }
+
+    // Single instance: a second copy would clash on hotkeys and restore the cursor on exit.
+    HANDLE hMutex = CreateMutexW(nullptr, FALSE, L"Local\\PrivacyHelperSingleInstance");
+    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        Log(L"Another instance is already running, exiting.");
+        CloseHandle(hMutex);
+        return 0;
     }
 
     return RunOverlay(hInstance);
